@@ -1,0 +1,6 @@
+LIBRARY version
+EXPORTS
+    GetFileVersionInfoW=_GameVersionInfo@16
+    GetFileVersionInfoSizeW=_GameVersionSize@8
+    VerQueryValueW=_GameQueryValue@16
+    VerQueryValueA=_GameQueryValueA@16

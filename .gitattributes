@@ -1,0 +1,15 @@
+* text=auto
+*.py text eol=lf
+*.c text eol=lf
+*.cpp text eol=lf
+*.h text eol=lf
+*.def text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+*.cmd text eol=crlf
+*.bat text eol=crlf
+/fontfix.ini text eol=crlf
+/siglus-scripts/Gameexe.ini text eol=crlf
+*.pck binary
+*.dat binary
+*.dll binary
