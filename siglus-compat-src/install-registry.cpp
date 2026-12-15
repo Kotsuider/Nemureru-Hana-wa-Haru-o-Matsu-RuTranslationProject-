@@ -19,6 +19,119 @@ decltype(&RegQueryValueExA) queryA;
 decltype(&RegQueryValueExW) queryW;
 decltype(&RegCloseKey) closeKey;
 
+decltype(&CreateFileW) originalCreateFileW;
+decltype(&GetFileAttributesW) originalGetFileAttributesW;
+decltype(&GetFileAttributesExW) originalGetFileAttributesExW;
+decltype(&FindFirstFileW) originalFindFirstFileW;
+
+bool HasSuffixInsensitive(const wchar_t* text, const wchar_t* suffix) {
+    const size_t textLen = wcslen(text);
+    const size_t suffixLen = wcslen(suffix);
+    return textLen >= suffixLen && _wcsicmp(text + textLen - suffixLen, suffix) == 0;
+}
+
+bool TryExistingPatchFile(const wchar_t* candidate, wchar_t (&outPath)[MAX_PATH]) {
+    if (!originalGetFileAttributesW) return false;
+    const DWORD attrs = originalGetFileAttributesW(candidate);
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+        return false;
+    }
+    return wcscpy_s(outPath, candidate) == 0;
+}
+
+bool ResolvePatchFilePath(LPCWSTR path, wchar_t (&outPath)[MAX_PATH]) {
+    if (!path || !*path || !gameDirectory[0]) return false;
+
+    const wchar_t* p = path;
+    if (wcsncmp(p, L"\\\\?\\", 4) == 0) p += 4;
+
+    wchar_t normalized[MAX_PATH];
+    size_t len = 0;
+    for (; p[len] && len < ARRAYSIZE(normalized) - 1; ++len) {
+        normalized[len] = (p[len] == L'/') ? L'\\' : p[len];
+    }
+    if (p[len] != L'\0') return false;
+    normalized[len] = L'\0';
+
+    const wchar_t* rel = nullptr;
+    const size_t dirLen = wcslen(gameDirectory);
+    if (len > dirLen && normalized[dirLen] == L'\\' &&
+        _wcsnicmp(normalized, gameDirectory, dirLen) == 0) {
+        rel = normalized + dirLen + 1;
+    } else if (normalized[0] != L'\\' && !wcschr(normalized, L':')) {
+        rel = normalized;
+        while (rel[0] == L'.' && rel[1] == L'\\') rel += 2;
+    } else {
+        return false;
+    }
+
+    while (*rel == L'\\') ++rel;
+    if (!*rel || _wcsnicmp(rel, L"patch\\", 6) == 0) return false;
+
+    const wchar_t* lastSlash = wcsrchr(rel, L'\\');
+    const wchar_t* fileName = lastSlash ? (lastSlash + 1) : rel;
+    if (!*fileName) return false;
+
+    const bool isGameexe = (_wcsicmp(fileName, L"Gameexe.dat") == 0);
+    const bool isG00 = HasSuffixInsensitive(fileName, L".g00");
+    if (!isGameexe && !isG00) return false;
+
+    wchar_t candidate[MAX_PATH];
+    if (swprintf_s(candidate, L"%ls\\patch\\%ls", gameDirectory, rel) > 0 &&
+        TryExistingPatchFile(candidate, outPath)) {
+        return true;
+    }
+    if (fileName != rel &&
+        swprintf_s(candidate, L"%ls\\patch\\%ls", gameDirectory, fileName) > 0 &&
+        TryExistingPatchFile(candidate, outPath)) {
+        return true;
+    }
+    return false;
+}
+
+HANDLE WINAPI HookCreateFileW(LPCWSTR fileName, DWORD desiredAccess, DWORD shareMode,
+                              LPSECURITY_ATTRIBUTES securityAttributes, DWORD creationDisposition,
+                              DWORD flagsAndAttributes, HANDLE templateFile) {
+    const bool readOnly = (desiredAccess & (GENERIC_WRITE | FILE_WRITE_DATA | FILE_APPEND_DATA | DELETE)) == 0;
+    const bool openExisting = (creationDisposition == OPEN_EXISTING || creationDisposition == OPEN_ALWAYS);
+    if (readOnly && openExisting) {
+        wchar_t redirected[MAX_PATH];
+        if (ResolvePatchFilePath(fileName, redirected)) {
+            return originalCreateFileW(redirected, desiredAccess, shareMode, securityAttributes,
+                                       creationDisposition, flagsAndAttributes, templateFile);
+        }
+    }
+    return originalCreateFileW(fileName, desiredAccess, shareMode, securityAttributes,
+                               creationDisposition, flagsAndAttributes, templateFile);
+}
+
+DWORD WINAPI HookGetFileAttributesW(LPCWSTR fileName) {
+    wchar_t redirected[MAX_PATH];
+    if (ResolvePatchFilePath(fileName, redirected)) {
+        return originalGetFileAttributesW(redirected);
+    }
+    return originalGetFileAttributesW(fileName);
+}
+
+BOOL WINAPI HookGetFileAttributesExW(LPCWSTR fileName, GET_FILEEX_INFO_LEVELS infoLevelId,
+                                     LPVOID fileInformation) {
+    wchar_t redirected[MAX_PATH];
+    if (ResolvePatchFilePath(fileName, redirected)) {
+        return originalGetFileAttributesExW(redirected, infoLevelId, fileInformation);
+    }
+    return originalGetFileAttributesExW(fileName, infoLevelId, fileInformation);
+}
+
+HANDLE WINAPI HookFindFirstFileW(LPCWSTR fileName, LPWIN32_FIND_DATAW findFileData) {
+    if (fileName && !wcspbrk(fileName, L"*?")) {
+        wchar_t redirected[MAX_PATH];
+        if (ResolvePatchFilePath(fileName, redirected)) {
+            return originalFindFirstFileW(redirected, findFileData);
+        }
+    }
+    return originalFindFirstFileW(fileName, findFileData);
+}
+
 bool ReadInstallKey() {
     wchar_t iniPath[MAX_PATH];
     if (swprintf_s(iniPath, L"%ls\\reg.ini", gameDirectory) < 0) {
@@ -143,16 +256,33 @@ void InitializeInstallRegistry() {
     wcscpy_s(setupDirectory, gameDirectory);
     auto parent = wcsrchr(setupDirectory, L'\\');
     if (parent && parent != setupDirectory + 2) *parent = L'\0';
-    if (!ReadInstallKey()) return;
+    const bool hasInstallKey = ReadInstallKey();
 
-    const HMODULE advapi = GetModuleHandleW(L"advapi32.dll");
-    if (!advapi || MH_Initialize() != MH_OK) return;
-    if (!Hook(advapi, "RegOpenKeyExA", OpenInstallA, openA) ||
-        !Hook(advapi, "RegOpenKeyExW", OpenInstallW, openW) ||
-        !Hook(advapi, "RegQueryValueExA", QueryInstallA, queryA) ||
-        !Hook(advapi, "RegQueryValueExW", QueryInstallW, queryW) ||
-        !Hook(advapi, "RegCloseKey", CloseInstall, closeKey) ||
-        MH_ApplyQueued() != MH_OK) {
+    if (MH_Initialize() != MH_OK) return;
+
+    bool anyHook = false;
+    const HMODULE kernel = GetModuleHandleW(L"kernelbase.dll")
+                               ? GetModuleHandleW(L"kernelbase.dll")
+                               : GetModuleHandleW(L"kernel32.dll");
+    if (kernel) {
+        if (Hook(kernel, "CreateFileW", HookCreateFileW, originalCreateFileW)) anyHook = true;
+        if (Hook(kernel, "GetFileAttributesW", HookGetFileAttributesW, originalGetFileAttributesW)) anyHook = true;
+        if (Hook(kernel, "GetFileAttributesExW", HookGetFileAttributesExW, originalGetFileAttributesExW)) anyHook = true;
+        if (Hook(kernel, "FindFirstFileW", HookFindFirstFileW, originalFindFirstFileW)) anyHook = true;
+    }
+
+    const HMODULE advapi = hasInstallKey ? GetModuleHandleW(L"advapi32.dll") : nullptr;
+    if (advapi) {
+        if (Hook(advapi, "RegOpenKeyExA", OpenInstallA, openA) &&
+            Hook(advapi, "RegOpenKeyExW", OpenInstallW, openW) &&
+            Hook(advapi, "RegQueryValueExA", QueryInstallA, queryA) &&
+            Hook(advapi, "RegQueryValueExW", QueryInstallW, queryW) &&
+            Hook(advapi, "RegCloseKey", CloseInstall, closeKey)) {
+            anyHook = true;
+        }
+    }
+
+    if (!anyHook || MH_ApplyQueued() != MH_OK) {
         MH_Uninitialize();
     }
 }

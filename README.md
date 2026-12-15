@@ -13,9 +13,8 @@
 ## Установка патча
 
 1. Установите оригинальную игру (`眠れる花は春をまつ。 -spring come-`).
-2. Скопируйте в папку (с заменой файлов сделав бэкап):
-   - `Scene.pck`
-   - `Gameexe.dat`
+2. Скопируйте в папку с игрой (оригинальные файлы игры не перезаписываются):
+   - `patch\` — переведённые сцены (`*.dat`), `Gameexe.dat` и графика (`*.g00` в `patch\` или `patch\g00\`)
    - `version.dll`
    - `fontfix.ini`
    - `LoaderDll.dll`
@@ -23,22 +22,31 @@
 3. Запустите `SiglusEngine.exe`.
 
 > [!NOTE]
+> Оригинальные `Scene.pck`, `Gameexe.dat` и файлы в `g00\` остаются нетронутыми — `version.dll` подгружает переведённые сцены, `Gameexe.dat` и `.g00` напрямую из папки `patch\`.
 > Шрифт можно выбрать прямо в настройках игры — патч поддерживает кириллические и моноширинные/пропорциональные шрифты, установленные в системе.
 
 ## Сборка из исходников
 
-### 1. Сценарий (`Scene.pck`) и настройки (`Gameexe.dat`)
+### 1. Сценарий (`patch\*.dat`) и настройки (`patch\Gameexe.dat`)
 
 Для сборки используется `siglus-ssu` (устанавливается отдельно из [siglus-ssu](https://github.com/Jirehlov/siglus-ssu)).
 
 ```bat
 cd siglus-scripts
 python scenario_md.py build
-copy /y Scene.translated.pck ..\Scene.pck
-
-siglus-ssu -c --gei Gameexe.ini out_gei
-copy /y out_gei\Gameexe.dat ..\Gameexe.dat
+siglus-ssu -x Scene.translated.pck out_scenes --angou ..\Backup\Scene.pck
 ```
+
+После распаковки скопируйте все файлы сцен `*.dat` (кроме `暗号.dat`) в `patch\` (или `patch\scene\`).
+
+Сборка `Gameexe.dat`:
+
+```bat
+siglus-ssu -c --gei Gameexe.ini out_gei
+copy /y out_gei\Gameexe.dat ..\patch\Gameexe.dat
+```
+
+Переведённую графику (`.g00`) можно класть в `patch\g00\` или прямо в корень `patch\`.
 
 Подробнее о работе скриптов сборки см. в [siglus-scripts/README.md](siglus-scripts/README.md).
 

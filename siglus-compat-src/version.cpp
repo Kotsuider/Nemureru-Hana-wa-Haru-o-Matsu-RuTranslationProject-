@@ -1,8 +1,10 @@
 #include <windows.h>
 #include <cwchar>
 #include <cstring>
+#include <memory>
 #include <set>
 #include <string>
+#include <vector>
 #if defined(SPRING_GLYPH_TRACE) || defined(SPRING_WIDTH_TRACE)
 #include <intrin.h>
 #include <cstdio>
@@ -792,6 +794,100 @@ bool InitializeDialogueWidth() {
 
     return true;
 }
+
+void* sceneDataResume = nullptr;
+std::vector<std::unique_ptr<BYTE[]>> patchedSceneBuffers;
+
+const BYTE* __fastcall ResolveSceneDataImpl(const BYTE* lexer, DWORD sceneIndex) {
+    const auto* dataIndex = *reinterpret_cast<const DWORD* const*>(lexer + 0x38);
+    const auto* dataBase = *reinterpret_cast<const BYTE* const*>(lexer + 0x3C);
+    const BYTE* original = dataBase + dataIndex[sceneIndex * 2];
+
+    const auto* nameIndex = *reinterpret_cast<const DWORD* const*>(lexer + 0x30);
+    const auto* nameBase = *reinterpret_cast<const wchar_t* const*>(lexer + 0x34);
+    if (!nameIndex || !nameBase) return original;
+
+    const DWORD nameOffset = nameIndex[sceneIndex * 2];
+    const DWORD nameLen = nameIndex[sceneIndex * 2 + 1];
+    if (nameLen == 0 || nameLen > 128) return original;
+
+    wchar_t sceneName[132];
+    memcpy(sceneName, nameBase + nameOffset, nameLen * sizeof(wchar_t));
+    sceneName[nameLen] = L'\0';
+
+    wchar_t gameDir[MAX_PATH];
+    const DWORD dirLen = GetModuleFileNameW(nullptr, gameDir, ARRAYSIZE(gameDir));
+    if (!dirLen || dirLen >= ARRAYSIZE(gameDir)) return original;
+    auto* slash = wcsrchr(gameDir, L'\\');
+    if (!slash) return original;
+    *slash = L'\0';
+
+    wchar_t candidates[2][MAX_PATH];
+    swprintf_s(candidates[0], L"%ls\\patch\\%ls.dat", gameDir, sceneName);
+    swprintf_s(candidates[1], L"%ls\\patch\\scene\\%ls.dat", gameDir, sceneName);
+
+    for (const auto& candidate : candidates) {
+        const HANDLE file = CreateFileW(candidate, GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) continue;
+
+        LARGE_INTEGER fileSize{};
+        const bool okSize = GetFileSizeEx(file, &fileSize) &&
+                            fileSize.QuadPart >= 0x84 &&
+                            fileSize.QuadPart <= 64 * 1024 * 1024;
+        if (!okSize) {
+            CloseHandle(file);
+            continue;
+        }
+
+        const DWORD size = static_cast<DWORD>(fileSize.QuadPart);
+        auto buffer = std::make_unique<BYTE[]>(size);
+        DWORD bytesRead = 0;
+        const bool okRead = ReadFile(file, buffer.get(), size, &bytesRead, nullptr) &&
+                            bytesRead == size;
+        CloseHandle(file);
+        if (!okRead) continue;
+
+        DWORD headerSize = 0;
+        memcpy(&headerSize, buffer.get(), sizeof(headerSize));
+        if (headerSize < 0x84 || headerSize > size) continue;
+
+        const BYTE* ptr = buffer.get();
+        patchedSceneBuffers.push_back(std::move(buffer));
+        return ptr;
+    }
+
+    return original;
+}
+
+__declspec(naked) void HookSceneData() {
+    __asm {
+        push eax
+        push ecx
+        push edx
+        mov ecx, eax
+        mov edx, ebp
+        call ResolveSceneDataImpl
+        mov esi, eax
+        pop edx
+        pop ecx
+        pop eax
+        jmp dword ptr [sceneDataResume]
+    }
+}
+
+bool InitializeScenePatchHook() {
+    static bool installed = false;
+    if (installed) return true;
+    auto* image = reinterpret_cast<BYTE*>(GetModuleHandleW(nullptr));
+    constexpr BYTE expected[] = {0x8B, 0x48, 0x38, 0x8B, 0x34, 0xE9, 0x03, 0x70, 0x3C};
+    sceneDataResume = image + 0x2C8C9;
+    if (PatchJumpSite(image + 0x2C8C0, expected, sizeof(expected), &HookSceneData)) {
+        installed = true;
+        return true;
+    }
+    return false;
+}
 }
 
 void RelaunchWithGameLocale();
@@ -800,6 +896,7 @@ DWORD WINAPI InitializeGameCompatibility(LPVOID) {
     RelaunchWithGameLocale();
     bool fontListPatched = false;
     bool dialogueWidthPatched = false;
+    bool scenePatchInstalled = false;
     for (unsigned attempt = 0; attempt < 400; ++attempt) {
         if (!fontListPatched) fontListPatched = AllowAdditionalFontCharsets();
 #if defined(SPRING_GLYPH_TRACE) || defined(SPRING_WIDTH_TRACE)
@@ -808,8 +905,9 @@ DWORD WINAPI InitializeGameCompatibility(LPVOID) {
         constexpr bool traceReady = true;
 #endif
         if (!dialogueWidthPatched) dialogueWidthPatched = InitializeDialogueWidth();
+        if (!scenePatchInstalled) scenePatchInstalled = InitializeScenePatchHook();
         if (fontListPatched && InitializeFontEnumeration() && InitializeFontOverride() &&
-            traceReady && dialogueWidthPatched) return 0;
+            traceReady && dialogueWidthPatched && scenePatchInstalled) return 0;
         Sleep(25);
     }
     return 0;
@@ -847,6 +945,7 @@ extern "C" BOOL WINAPI GameQueryValue(LPCVOID block, LPCWSTR query, LPVOID* data
         FixTokyoNameCheck();
 
         UsePortableSaveDirectory();
+        InitializeScenePatchHook();
         *data = japaneseTranslation;
         *length = sizeof(japaneseTranslation);
     }
